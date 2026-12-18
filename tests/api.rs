@@ -1429,3 +1429,69 @@ async fn profile_instructions_preserve_context_and_reject_invalid_text() {
         json!(["remote"])
     );
 }
+
+#[tokio::test]
+async fn vacancy_ratings_sort_across_pages_and_can_be_cleared() {
+    let t = TestApp::new().await;
+    let company = t.company("Acme").await;
+    let mut ids = Vec::new();
+    for external in ["first", "second", "third", "fourth"] {
+        let record = t
+            .post("vacancy-source-references", input(&company, external))
+            .await;
+        ids.push(record["vacancy_id"].clone());
+    }
+    let path = format!("vacancies/{}", ids[0].as_str().unwrap());
+    for invalid in [json!(0), json!(6), json!(1.5), json!("5")] {
+        assert_eq!(
+            t.call("PATCH", &path, json!({"rating":invalid}), None)
+                .await
+                .0,
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+    }
+    for (id, rating) in ids.iter().zip([5, 2, 2]) {
+        let url = format!("vacancies/{}", id.as_str().unwrap());
+        assert_eq!(
+            t.call("PATCH", &url, json!({"rating":rating}), None)
+                .await
+                .0,
+            StatusCode::OK
+        );
+    }
+    t.call("PATCH", &path, json!({"notes":"keep"}), None).await;
+    let filtered = t
+        .get("vacancies?rating=0&rating=5&status=new&limit=1")
+        .await;
+    assert_eq!(filtered["items"][0]["id"], ids[0]);
+    let cursor = filtered["next_cursor"].as_str().unwrap();
+    let second = t
+        .get(&format!(
+            "vacancies?rating=5&rating=0&status=new&limit=1&cursor={cursor}"
+        ))
+        .await;
+    assert_eq!(second["items"][0]["id"], ids[3]);
+    assert!(second["next_cursor"].is_null());
+    assert_eq!(
+        t.call("GET", "vacancies?rating=6", Value::Null, None)
+            .await
+            .0,
+        StatusCode::BAD_REQUEST
+    );
+    let mut page = t.get("vacancies?limit=1").await;
+    let mut seen = Vec::new();
+    for expected in [json!(5), json!(2), json!(2), Value::Null] {
+        let item = &page["items"][0];
+        assert_eq!(item["rating"], expected);
+        assert!(!seen.contains(&item["id"]));
+        seen.push(item["id"].clone());
+        if let Some(cursor) = page["next_cursor"].as_str() {
+            page = t.get(&format!("vacancies?limit=1&cursor={cursor}")).await;
+        }
+    }
+    assert!(page["next_cursor"].is_null());
+    let (status, result) = t.call("PATCH", &path, json!({"rating":null}), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(result["data"]["notes"], "keep");
+    assert!(t.get(&path).await["data"]["rating"].is_null());
+}

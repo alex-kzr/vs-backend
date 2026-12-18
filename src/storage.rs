@@ -160,6 +160,10 @@ pub async fn hydrate(
             }
         }
         "vacancy" => {
+            // Older vacancy records have no rating field.
+            if data.get("rating").is_none() {
+                data["rating"] = Value::Null;
+            }
             let company = get(
                 c,
                 "company",
@@ -211,6 +215,8 @@ struct Cursor {
     scope: String,
     filters: BTreeMap<String, String>,
     high: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rating: Option<i64>,
     sort: String,
     id: String,
 }
@@ -269,11 +275,12 @@ pub async fn read(c: &mut SqliteConnection, parts: &[&str], query: &str) -> Resu
     let mut args = BTreeMap::new();
     let mut selections: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for (k, value) in url::form_urlencoded::parse(query.as_bytes()) {
-        let multiple = (k == "status" && t == "vacancy")
+        let multiple = (matches!(k.as_ref(), "status" | "rating") && t == "vacancy")
             || (k == "company_id" && matches!(t, "vacancy" | "contact" | "conversation"))
             || (matches!(k.as_ref(), "source_code" | "cv_state") && t == "cv");
         if multiple {
             if (k == "status" && !v::STATUSES.contains(&value.as_ref()))
+                || (k == "rating" && !matches!(value.as_ref(), "0" | "1" | "2" | "3" | "4" | "5"))
                 || (k == "company_id" && uuid::Uuid::parse_str(&value).is_err())
             {
                 return Err(query_error("invalid_query"));
@@ -350,6 +357,7 @@ pub async fn read(c: &mut SqliteConnection, parts: &[&str], query: &str) -> Resu
         "vacancy" => &[
             "q",
             "status",
+            "rating",
             "company_id",
             "source_id",
             "search_configuration_id",
@@ -381,6 +389,13 @@ pub async fn read(c: &mut SqliteConnection, parts: &[&str], query: &str) -> Resu
     if token
         .as_ref()
         .is_some_and(|x| x.scope != scope || x.filters != args || x.high < 0)
+    {
+        return Err(query_error("invalid_cursor"));
+    }
+    if t == "vacancy"
+        && token
+            .as_ref()
+            .is_some_and(|x| !matches!(x.rating, Some(0..=5)))
     {
         return Err(query_error("invalid_cursor"));
     }
@@ -446,12 +461,12 @@ pub async fn read(c: &mut SqliteConnection, parts: &[&str], query: &str) -> Resu
                 sql.push_str(" AND EXISTS(SELECT 1 FROM vacancy_discovery d WHERE d.vacancy_id=r.id AND d.search_configuration_id=?)");
                 binds.push(value.clone());
             }
-            "status" | "company_id" => {
+            "status" | "rating" | "company_id" => {
                 let values: Vec<_> = value.split(',').collect();
-                let column = if k == "status" {
-                    "json_extract(data,'$.status')"
-                } else {
-                    "r.company_id"
+                let column = match k.as_str() {
+                    "status" => "json_extract(data,'$.status')",
+                    "rating" => "CAST(COALESCE(json_extract(data,'$.rating'),0) AS TEXT)",
+                    _ => "r.company_id",
                 };
                 sql.push_str(&format!(
                     " AND {column} IN ({})",
@@ -472,21 +487,38 @@ pub async fn read(c: &mut SqliteConnection, parts: &[&str], query: &str) -> Resu
     } else {
         format!("json_extract(data,'$.{sort}')")
     };
+    // Zero sorts unrated vacancies last, including records predating ratings.
+    let (keys, positions, order) = if t == "vacancy" {
+        let rating = "COALESCE(json_extract(data,'$.rating'),0)";
+        (
+            format!("{rating},{sort_expression},id"),
+            "CAST(? AS INTEGER),?,?",
+            format!("{rating} DESC,{sort_expression} DESC,id DESC"),
+        )
+    } else {
+        (
+            format!("{sort_expression},id"),
+            if sort == "_sequence" {
+                "CAST(? AS INTEGER),?"
+            } else {
+                "?,?"
+            },
+            format!("{sort_expression} {direction},id {direction}"),
+        )
+    };
     if let Some(x) = &token {
-        let position = if sort == "_sequence" {
-            "CAST(? AS INTEGER)"
-        } else {
-            "?"
-        };
-        sql.push_str(&format!(
-            " AND ({sort_expression},id){comparison}({position},?)"
-        ));
+        if t == "vacancy" {
+            binds.push(
+                x.rating
+                    .ok_or_else(|| query_error("invalid_cursor"))?
+                    .to_string(),
+            );
+        }
+        sql.push_str(&format!(" AND ({keys}){comparison}({positions})"));
         binds.push(x.sort.clone());
         binds.push(x.id.clone());
     }
-    sql.push_str(&format!(
-        " ORDER BY {sort_expression} {direction},id {direction} LIMIT ?"
-    ));
+    sql.push_str(&format!(" ORDER BY {order} LIMIT ?"));
     let mut q = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(high);
     for b in binds {
         q = q.bind(b);
@@ -509,6 +541,7 @@ pub async fn read(c: &mut SqliteConnection, parts: &[&str], query: &str) -> Resu
                     scope,
                     filters: args,
                     high,
+                    rating: (t == "vacancy").then(|| last["rating"].as_i64().unwrap_or(0)),
                     sort: if sort == "_sequence" {
                         last_sequence.to_string()
                     } else {

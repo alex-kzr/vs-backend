@@ -408,7 +408,7 @@ pub async fn patch(c: &mut SqliteConnection, parts: &[&str], input: Value) -> Re
         "company" => &["name", "website", "notes"],
         "search_configuration" => &["name", "criteria_version", "criteria", "enabled"],
         "contact" => &["display_name", "email", "profile_url", "notes", "role_ids"],
-        "vacancy" => &["status", "notes"],
+        "vacancy" => &["status", "rating", "notes"],
         _ => return Err(ApiError::missing()),
     };
     v::object(&input, allowed)?;
@@ -436,7 +436,14 @@ pub async fn patch(c: &mut SqliteConnection, parts: &[&str], input: Value) -> Re
             if !v::STATUSES.contains(&status.as_str()) {
                 return Err(ApiError::field("status", "Unsupported status."));
             }
-            json!({"status":status,"notes":v::optional(&fields,"notes",10000)?})
+            let rating = &fields["rating"];
+            if !rating.is_null() && !matches!(rating.as_u64(), Some(1..=5)) {
+                return Err(ApiError::field(
+                    "rating",
+                    "Use an integer from 1 to 5 or null.",
+                ));
+            }
+            json!({"status":status,"rating":rating,"notes":v::optional(&fields,"notes",10000)?})
         }
         _ => return Err(ApiError::missing()),
     };
